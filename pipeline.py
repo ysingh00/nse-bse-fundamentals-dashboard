@@ -974,7 +974,7 @@ def main() -> None:
             include_synced=args.include_synced or bool(args.symbols),
             symbols=args.symbols,
             max_workers=args.workers,
-            progress_cb=lambda d, t, m: print(f"[{d}/{t}] {m}") if (d % 10 == 0 or d == t) else None,
+            progress_cb=lambda d, t, m: print(f"[{d}/{t}] {m}", flush=True) if (d % 10 == 0 or d == t) else None,
         )
         print("Enrichment summary:", res)
 
