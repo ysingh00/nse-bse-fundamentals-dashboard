@@ -1,0 +1,280 @@
+"""Company deep-dive view with 12-metric scorecard and historical ECharts."""
+
+from __future__ import annotations
+
+import pandas as pd
+import streamlit as st
+
+import pipeline
+import ui_utils
+
+df = ui_utils.cached_companies_df()
+
+with st.container(horizontal=True, vertical_alignment="center"):
+    with st.container(gap=None):
+        st.title("Company deep dive", icon=":material/monitoring:", anchor=False)
+        st.caption("Inspect all 12 fundamentals, exchange metadata, shareholding, and multi-year trends.")
+
+if df.empty:
+    st.info("No companies in the database yet. Open Data sync & coverage to fetch the NSE & BSE universe.", icon=":material/info:")
+    st.stop()
+
+# Build readable labels prioritizing enriched companies first
+df_labels = df.copy()
+df_labels["display_label"] = df_labels.apply(
+    lambda r: (
+        f"{r['company_name']} "
+        f"({r['nse_symbol'] or r['bse_code'] or r['company_key']})"
+        f"{'' if r['sync_status'] == 'synced' else ' [pending enrichment]'}"
+    ),
+    axis=1,
+)
+keys = df_labels["company_key"].tolist()
+labels_map = dict(zip(keys, df_labels["display_label"]))
+
+default_idx = 0
+preselected = st.session_state.get("selected_company_key")
+if preselected in keys:
+    default_idx = keys.index(preselected)
+
+ctrl_c1, ctrl_c2 = st.columns([4, 1], vertical_alignment="bottom")
+selected_key = ctrl_c1.selectbox(
+    "Select NSE or BSE listed company",
+    options=keys,
+    index=default_idx,
+    format_func=lambda k: labels_map.get(k, k),
+    key="deep_dive_company_select",
+)
+st.session_state["selected_company_key"] = selected_key
+
+row = df[df["company_key"] == selected_key].iloc[0].to_dict()
+
+if ctrl_c2.button(
+    "Refresh live",
+    icon=":material/refresh:",
+    type="primary",
+    width="stretch",
+    help="Fetch latest NSE, BSE, and Screener.in fundamentals for this company",
+):
+    with st.spinner(f"Fetching live data for {row.get('company_name')}..."):
+        ok, msg = pipeline.enrich_single_company(
+            row,
+            pipeline.RateLimiter(0.3),
+            pipeline.RateLimiter(0.2),
+        )
+        st.cache_data.clear()
+    if ok:
+        st.success(msg, icon=":material/check_circle:")
+        st.rerun()
+    else:
+        st.error(msg, icon=":material/error:")
+
+# Identity & provenance card
+with st.container(border=True):
+    st.subheader(row.get("company_name") or "Company", anchor=False)
+    st.markdown(
+        f"**Exchanges:** {row.get('exchanges') or '—'} · "
+        f"**NSE:** `{row.get('nse_symbol') or '—'}` · "
+        f"**BSE:** `{row.get('bse_code') or '—'}` · "
+        f"**ISIN:** `{row.get('isin') or '—'}`"
+    )
+    st.caption(
+        f"Sector: {row.get('sector') or '—'} · "
+        f"Industry: {row.get('industry') or '—'} · "
+        f"Sources: {row.get('data_sources') or '—'} · "
+        f"Last synced: {row.get('last_synced_at') or 'Pending'}"
+    )
+
+if row.get("sync_status") != "synced":
+    st.warning(
+        "This company's deep fundamentals have not been synced yet. Click 'Refresh live' above to pull NSE, BSE, and Screener.in metrics immediately.",
+        icon=":material/pending:",
+    )
+
+# 12+ Metrics Grid
+with st.grid(4, gap="medium", row_height=115):
+    st.metric("Market cap", ui_utils.fmt_cr(row.get("market_cap_cr")), border=True, height="stretch")
+    st.metric("Current price", ui_utils.fmt_num(row.get("current_price"), prefix="₹"), border=True, height="stretch")
+    st.metric("EPS", ui_utils.fmt_num(row.get("eps"), prefix="₹"), border=True, height="stretch")
+    st.metric("Operating profit margin", ui_utils.fmt_num(row.get("opm_pct"), suffix="%"), border=True, height="stretch")
+
+    st.metric(
+        "Revenue growth (YoY/TTM)",
+        ui_utils.fmt_num(row.get("revenue_growth_yoy"), suffix="%"),
+        f"3Y CAGR: {ui_utils.fmt_num(row.get('revenue_growth_3y'), suffix='%')}",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    st.metric(
+        "Net profit growth (YoY/TTM)",
+        ui_utils.fmt_num(row.get("net_profit_growth_yoy"), suffix="%"),
+        f"3Y CAGR: {ui_utils.fmt_num(row.get('net_profit_growth_3y'), suffix='%')}",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    st.metric("ROE", ui_utils.fmt_num(row.get("roe"), suffix="%"), border=True, height="stretch")
+    st.metric("ROCE", ui_utils.fmt_num(row.get("roce"), suffix="%"), border=True, height="stretch")
+
+    st.metric("Debt to equity", ui_utils.fmt_num(row.get("debt_to_equity"), suffix="x"), border=True, height="stretch")
+    st.metric("P/E ratio", ui_utils.fmt_num(row.get("pe_ratio"), suffix="x"), border=True, height="stretch")
+    st.metric("P/B ratio", ui_utils.fmt_num(row.get("pb_ratio"), suffix="x"), border=True, height="stretch")
+    st.metric("Free cash flow", ui_utils.fmt_cr(row.get("free_cash_flow_cr")), border=True, height="stretch")
+
+    st.metric("Promoter holding", ui_utils.fmt_num(row.get("promoter_holding_pct"), suffix="%"), border=True, height="stretch")
+    st.metric(
+        "Promoter pledging",
+        ui_utils.fmt_num(row.get("promoter_pledge_pct"), suffix="%"),
+        ui_utils.pledge_risk_label(row.get("promoter_pledge_pct")),
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    st.metric("52W high / low", f"{ui_utils.fmt_num(row.get('high_52w'), prefix='₹', decimals=0)} / {ui_utils.fmt_num(row.get('low_52w'), prefix='₹', decimals=0)}", border=True, height="stretch")
+    st.metric("Dividend yield", ui_utils.fmt_num(row.get("dividend_yield_pct"), suffix="%"), border=True, height="stretch")
+
+# Historical charts
+hist = ui_utils.cached_company_history(selected_key)
+if not hist.empty:
+    c1, c2 = st.columns(2)
+
+    # Chart 1: Sales, Operating Profit, Net Profit
+    with c1:
+        with st.container(border=True):
+            ui_utils.card_header("Revenue & profit trajectory", "Annual & TTM figures (₹ Cr)")
+            pl_wide = (
+                hist[(hist["section"] == "profit_loss") & (hist["metric"].isin(["Sales", "Operating Profit", "Net Profit"]))]
+                .pivot_table(index=["period_order", "period"], columns="metric", values="value", aggfunc="first")
+                .reset_index()
+                .sort_values("period_order")
+            )
+            if not pl_wide.empty:
+                pl_wide["period"] = pl_wide["period"].astype(str)
+                pl_wide = pl_wide.drop(columns=["period_order"])
+                series_names = [m for m in ["Sales", "Operating Profit", "Net Profit"] if m in pl_wide.columns]
+                st.echarts_chart(
+                    {
+                        "legend": {},
+                        "tooltip": {"trigger": "axis"},
+                        "grid": {"left": 60, "right": 20, "top": 40, "bottom": 40},
+                        "dataset": {"source": pl_wide},
+                        "xAxis": {"type": "category"},
+                        "yAxis": {"type": "value", "name": "₹ Cr"},
+                        "series": [
+                            {"type": "bar", "name": m, "encode": {"x": "period", "y": m}}
+                            for m in series_names
+                        ],
+                    },
+                    height=330,
+                    key=f"cd_pl_{selected_key}",
+                    alt="Multi-year sales, operating profit, and net profit bar chart",
+                )
+            else:
+                st.caption("No historical P&L table available.")
+
+    # Chart 2: OPM % & ROCE %
+    with c2:
+        with st.container(border=True):
+            ui_utils.card_header("Operating margin & capital return", "OPM % and ROCE % over fiscal years")
+            opm_df = hist[(hist["section"] == "profit_loss") & (hist["metric"] == "OPM %")]
+            roce_df = hist[(hist["section"] == "ratios") & (hist["metric"] == "ROCE %")]
+            combined = pd.concat([opm_df, roce_df], ignore_index=True)
+            if not combined.empty:
+                mr_wide = (
+                    combined.pivot_table(index=["period_order", "period"], columns="metric", values="value", aggfunc="first")
+                    .reset_index()
+                    .sort_values("period_order")
+                )
+                mr_wide["period"] = mr_wide["period"].astype(str)
+                mr_wide = mr_wide.drop(columns=["period_order"])
+                mr_series = [m for m in ["OPM %", "ROCE %"] if m in mr_wide.columns]
+                st.echarts_chart(
+                    {
+                        "legend": {},
+                        "tooltip": {"trigger": "axis"},
+                        "grid": {"left": 50, "right": 20, "top": 40, "bottom": 40},
+                        "dataset": {"source": mr_wide},
+                        "xAxis": {"type": "category"},
+                        "yAxis": {"type": "value", "name": "%"},
+                        "series": [
+                            {"type": "line", "name": m, "smooth": True, "encode": {"x": "period", "y": m}}
+                            for m in mr_series
+                        ],
+                    },
+                    height=330,
+                    key=f"cd_mr_{selected_key}",
+                    alt="Historical trend of operating profit margin percentage and ROCE percentage",
+                )
+            else:
+                st.caption("No historical OPM or ROCE series available.")
+
+    c3, c4 = st.columns(2)
+    with c3:
+        with st.container(border=True):
+            ui_utils.card_header("Free cash flow & borrowings", "Annual cash generation vs debt (₹ Cr)")
+            cf_bs = hist[
+                ((hist["section"] == "cash_flow") & (hist["metric"].isin(["Free Cash Flow", "Operating Cash Flow"])))
+                | ((hist["section"] == "balance_sheet") & (hist["metric"] == "Borrowings"))
+            ]
+            if not cf_bs.empty:
+                cf_wide = (
+                    cf_bs.pivot_table(index=["period_order", "period"], columns="metric", values="value", aggfunc="first")
+                    .reset_index()
+                    .sort_values("period_order")
+                )
+                cf_wide["period"] = cf_wide["period"].astype(str)
+                cf_wide = cf_wide.drop(columns=["period_order"])
+                cf_series = [m for m in ["Operating Cash Flow", "Free Cash Flow", "Borrowings"] if m in cf_wide.columns]
+                st.echarts_chart(
+                    {
+                        "legend": {},
+                        "tooltip": {"trigger": "axis"},
+                        "grid": {"left": 60, "right": 20, "top": 40, "bottom": 40},
+                        "dataset": {"source": cf_wide},
+                        "xAxis": {"type": "category"},
+                        "yAxis": {"type": "value", "name": "₹ Cr"},
+                        "series": [
+                            {"type": "bar", "name": m, "encode": {"x": "period", "y": m}}
+                            for m in cf_series
+                        ],
+                    },
+                    height=320,
+                    key=f"cd_cf_{selected_key}",
+                    alt="Historical operating cash flow, free cash flow, and borrowings comparison",
+                )
+            else:
+                st.caption("No cash flow or borrowings history available.")
+
+    with c4:
+        with st.container(border=True):
+            ui_utils.card_header("Shareholding pattern trend", "Quarterly ownership breakdown (%)")
+            sh_df = hist[hist["section"] == "shareholding"]
+            if not sh_df.empty:
+                sh_wide = (
+                    sh_df.pivot_table(index=["period_order", "period"], columns="metric", values="value", aggfunc="first")
+                    .reset_index()
+                    .sort_values("period_order")
+                )
+                sh_wide["period"] = sh_wide["period"].astype(str)
+                sh_wide = sh_wide.drop(columns=["period_order"])
+                sh_series = [m for m in ["Promoters %", "FIIs %", "DIIs %", "Public %"] if m in sh_wide.columns]
+                st.echarts_chart(
+                    {
+                        "legend": {},
+                        "tooltip": {"trigger": "axis"},
+                        "grid": {"left": 50, "right": 20, "top": 40, "bottom": 40},
+                        "dataset": {"source": sh_wide},
+                        "xAxis": {"type": "category"},
+                        "yAxis": {"type": "value", "max": 100, "name": "%"},
+                        "series": [
+                            {"type": "line", "name": m, "stack": "shp", "areaStyle": {"opacity": 0.25}, "encode": {"x": "period", "y": m}}
+                            for m in sh_series
+                        ],
+                    },
+                    height=320,
+                    key=f"cd_shp_{selected_key}",
+                    alt="Quarterly shareholding pattern trend across promoters, FIIs, DIIs, and public",
+                )
+            else:
+                st.caption("No quarterly shareholding trend available.")

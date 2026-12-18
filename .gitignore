@@ -1,0 +1,25 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Streamlit secrets (never commit credentials)
+.streamlit/secrets.toml
+
+# SQLite transient WAL/SHM sidecars (keep fundamentals.db committed for cloud boot)
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
