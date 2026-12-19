@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import gzip
 import os
+import shutil
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,9 +65,45 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_UNPACK_LOCK = threading.Lock()
+
+
+def ensure_db_unpacked(db_path: Path | None = None) -> None:
+    """Thread-safely decompress fundamentals.db.gz into fundamentals.db when missing or newer."""
+    target = db_path or DB_PATH
+    gz_path = target.with_suffix(target.suffix + ".gz")
+    if not gz_path.exists():
+        return
+    with _UNPACK_LOCK:
+        if not target.exists() or (gz_path.stat().st_mtime > target.stat().st_mtime + 2.0):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target.with_suffix(".db.unpacking")
+            with gzip.open(gz_path, "rb") as src, tmp_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.replace(tmp_path, target)
+
+
+def export_compressed_snapshot(db_path: Path | None = None) -> Path:
+    """Checkpoint WAL, vacuum SQLite, and write a gzipped snapshot for GitHub/Cloud."""
+    target = db_path or DB_PATH
+    conn = sqlite3.connect(str(target), timeout=60.0)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute("VACUUM;")
+    finally:
+        conn.close()
+    gz_path = target.with_suffix(target.suffix + ".gz")
+    with target.open("rb") as src, gzip.open(gz_path, "wb", compresslevel=9) as dst:
+        shutil.copyfileobj(src, dst)
+    # Keep target mtime at least as fresh as gz_path so local runs skip redundant unpacking
+    os.utime(target, None)
+    return gz_path
+
+
 def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     """Open a configured SQLite connection with WAL mode and row factory."""
     target = db_path or DB_PATH
+    ensure_db_unpacked(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), timeout=30.0)
     conn.row_factory = sqlite3.Row

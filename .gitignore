@@ -14,10 +14,12 @@ __pycache__/
 # Streamlit secrets (never commit credentials)
 .streamlit/secrets.toml
 
-# SQLite transient WAL/SHM sidecars (keep fundamentals.db committed for cloud boot)
+# SQLite raw DB & transient WAL/SHM sidecars (track compressed fundamentals.db.gz for GitHub/Cloud)
+data/fundamentals.db
 data/*.db-wal
 data/*.db-shm
 data/*.db-journal
+data/*.db.unpacking
 
 # Logs & OS files
 *.log
