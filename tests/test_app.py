@@ -13,6 +13,11 @@ from streamlit.testing.v1 import AppTest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import sqlite3
+
+import pandas as pd
+
+import confluence  # noqa: E402
 import db  # noqa: E402
 import pipeline  # noqa: E402
 
@@ -146,6 +151,7 @@ class DashboardTests(unittest.TestCase):
                 self.assertEqual(at.dataframe[0].value.iloc[0]["nse_symbol"], "TCS")
 
                 for page_rel in [
+                    "app_pages/intraday_confluence.py",
                     "app_pages/company_detail.py",
                     "app_pages/market_overview.py",
                     "app_pages/data_sync.py",
@@ -155,6 +161,70 @@ class DashboardTests(unittest.TestCase):
             finally:
                 db.DB_PATH = orig_db
                 st.cache_data.clear()
+
+    def test_confluence_indicators_and_position_sizing(self) -> None:
+        # Synthetic 5-minute session bars trending upward above VWAP & 15m ORH
+        idx = pd.date_range("2026-12-18 09:15", periods=25, freq="5min", tz="Asia/Kolkata")
+        prices = [100.0 + i * 0.5 for i in range(25)]
+        bars = pd.DataFrame(
+            {
+                "Open": prices,
+                "High": [p + 0.4 for p in prices],
+                "Low": [p - 0.3 for p in prices],
+                "Close": [p + 0.2 for p in prices],
+                "Volume": [10000] * 24 + [30000],
+            },
+            index=idx,
+        )
+        sess_df, summary = confluence.compute_session_indicators(bars)
+        self.assertEqual(summary["tech_status"], "Live 5m OK")
+        self.assertGreater(summary["live_ltp"], summary["vwap"])
+        self.assertGreater(summary["ema9"], summary["ema20"])
+        self.assertGreater(summary["vol_spike_x"], 2.0)
+        self.assertFalse(sess_df.empty)
+
+        plan = confluence.calculate_position_plan(100000.0, 1.0, 200.0, 195.0, 2.0)
+        self.assertTrue(plan["valid"])
+        self.assertEqual(plan["side"], "LONG")
+        self.assertEqual(plan["qty"], 200)
+        self.assertEqual(plan["target"], 210.0)
+        self.assertEqual(plan["actual_risk"], 1000.0)
+
+    def test_confluence_cross_db_join(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fund_file = _seed_temp_db(tmp_path)
+            fii_file = tmp_path / "test_fii.db"
+            conn = sqlite3.connect(str(fii_file))
+            conn.executescript(
+                """
+                CREATE TABLE fii_dii_flows (
+                    trade_date TEXT, category TEXT, buy_value_cr REAL, sell_value_cr REAL, net_value_cr REAL, fetched_at TEXT
+                );
+                INSERT INTO fii_dii_flows VALUES
+                    ('2026-12-18', 'FII/FPI', 10000, 6000, 4000, '2026-12-18T16:00:00Z'),
+                    ('2026-12-18', 'DII', 8000, 7500, 500, '2026-12-18T16:00:00Z');
+                CREATE TABLE large_deals (
+                    trade_date TEXT, deal_type TEXT, symbol TEXT, security_code TEXT, security_name TEXT,
+                    client_name TEXT, buy_sell TEXT, quantity INTEGER, price REAL, value_cr REAL, remarks TEXT, fetched_at TEXT
+                );
+                INSERT INTO large_deals VALUES
+                    ('2026-12-18', 'BULK', 'TCS', '', 'Tata Consultancy Services Limited', 'SBI MUTUAL FUND', 'BUY', 500000, 2480.0, 124.0, '', '2026-12-18T16:00:00Z'),
+                    ('2026-12-18', 'BULK', 'JSWSTEEL', '', 'JSW Steel Limited', 'GRAVITON RESEARCH CAPITAL LLP', 'BUY', 100000, 980.0, 9.8, '', '2026-12-18T16:00:00Z'),
+                    ('2026-12-18', 'BULK', 'JSWSTEEL', '', 'JSW Steel Limited', 'GRAVITON RESEARCH CAPITAL LLP', 'SELL', 100000, 981.0, 9.81, '', '2026-12-18T16:00:00Z');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            bundle = confluence.build_confluence_dataset(fii_db_path=fii_file, fund_db_path=fund_file)
+            self.assertEqual(bundle["macro_summary"]["regime"], "Bullish tailwind")
+            cdf = bundle["confluence_df"]
+            tcs_row = cdf[cdf["symbol"] == "TCS"].iloc[0]
+            jsw_row = cdf[cdf["symbol"] == "JSWSTEEL"].iloc[0]
+            self.assertEqual(tcs_row["direction"], "Long bias")
+            self.assertGreaterEqual(tcs_row["confluence_score"], 80)
+            self.assertEqual(jsw_row["setup_grade"], "Avoid / Trap")
 
 
 if __name__ == "__main__":

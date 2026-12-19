@@ -17,6 +17,11 @@ pages = [
         default=True,
     ),
     st.Page(
+        "app_pages/intraday_confluence.py",
+        title="Intraday confluence",
+        icon=":material/bolt:",
+    ),
+    st.Page(
         "app_pages/company_detail.py",
         title="Company deep dive",
         icon=":material/monitoring:",
