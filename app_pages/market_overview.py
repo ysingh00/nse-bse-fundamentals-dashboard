@@ -170,41 +170,71 @@ with col_b:
             )
 
 with st.container(border=True):
-    ui_utils.card_header(
-        "Promoter pledge watchlist (all disclosed > 0%)",
-        "Includes bulk NSE pledge filings across the full 5,300+ universe even before deep enrichment",
-    )
-    watchlist = (
+    watchlist_raw = (
         df[df["promoter_pledge_pct"].fillna(0) > 0]
         .sort_values(["promoter_pledge_pct", "market_cap_cr"], ascending=[False, False])
         .head(100)
-    )[
-        [
-            "company_name",
-            "nse_symbol",
-            "bse_code",
-            "market_cap_cr",
-            "promoter_holding_pct",
-            "promoter_pledge_pct",
-            "promoter_pledge_total_pct",
-            "debt_to_equity",
-            "roe",
-            "pe_ratio",
+    )
+    wl_live_cnt = 0
+    wl_fetched_at = ""
+    if not watchlist_raw.empty:
+        watchlist_enriched, wl_live_cnt, wl_fetched_at = ui_utils.enrich_df_with_live_quotes(
+            watchlist_raw, max_symbols=50
+        )
+        watchlist_enriched = ui_utils.enrich_df_with_action_signals(watchlist_enriched, max_symbols=50)
+        watchlist = watchlist_enriched[
+            [
+                "company_name",
+                "nse_symbol",
+                "bse_code",
+                "market_cap_cr",
+                "live_price",
+                "price_change_pct",
+                "price_trend",
+                "action_badge",
+                "promoter_holding_pct",
+                "promoter_pledge_pct",
+                "promoter_pledge_total_pct",
+                "debt_to_equity",
+                "roe",
+                "pe_ratio",
+            ]
         ]
-    ]
+    else:
+        watchlist = pd.DataFrame()
+
+    wl_caption = "Includes bulk NSE pledge filings across the full 5,300+ universe even before deep enrichment."
+    if wl_live_cnt > 0:
+        wl_caption += f" Live quotes updated {wl_fetched_at} ({wl_live_cnt} of {min(len(watchlist), 50)} top-mcap rows)."
+
+    ui_utils.card_header(
+        "Promoter pledge watchlist (all disclosed > 0%)",
+        wl_caption,
+    )
     if watchlist.empty:
         st.caption("No pledged companies found.")
     else:
+        styled_wl = ui_utils.style_price_change_cells(watchlist)
         st.dataframe(
-            watchlist,
+            styled_wl,
             height=340,
             hide_index=True,
-            alt="Watchlist of NSE and BSE companies with positive promoter pledging",
+            alt="Watchlist of NSE and BSE companies with positive promoter pledging, live price, percentage change, and up or down indicator",
             column_config={
                 "company_name": st.column_config.TextColumn("Company", pinned=True),
                 "nse_symbol": st.column_config.TextColumn("NSE"),
                 "bse_code": st.column_config.TextColumn("BSE"),
                 "market_cap_cr": st.column_config.NumberColumn("Mkt cap (₹ Cr)", format="%,.0f"),
+                "live_price": st.column_config.NumberColumn("Live price (₹)", format="₹%,.2f"),
+                "price_change_pct": st.column_config.NumberColumn("Change %", format="%+.2f%%"),
+                "price_trend": st.column_config.TextColumn("Up / Down", width="small"),
+                "action_badge": st.column_config.MultiselectColumn(
+                    "Signal",
+                    options=["BUY", "HOLD", "SELL"],
+                    color=["green", "orange", "red"],
+                    help="Technical indicator prediction (EMA20/DMA50/DMA200, RSI, MACD, Bollinger Bands, Volume)",
+                    width="small",
+                ),
                 "promoter_holding_pct": st.column_config.NumberColumn("Promoter %", format="%.2f%%"),
                 "promoter_pledge_pct": st.column_config.NumberColumn("Promoter pledged %", format="%.2f%%"),
                 "promoter_pledge_total_pct": st.column_config.NumberColumn("Total shares pledged %", format="%.2f%%"),

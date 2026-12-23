@@ -32,9 +32,41 @@ df_labels["display_label"] = df_labels.apply(
 keys = df_labels["company_key"].tolist()
 labels_map = dict(zip(keys, df_labels["display_label"]))
 
-preselected = st.session_state.get("selected_company_key")
-if "company" not in st.session_state and preselected in keys:
-    st.session_state["company"] = preselected
+# Resolve target company from URL query param (?company=...) first, then session state.
+url_company = str(st.query_params.get("company") or "").strip()
+resolved_url_key: str | None = None
+if url_company:
+    if url_company in keys:
+        resolved_url_key = url_company
+    else:
+        url_upper = url_company.upper()
+        match_df = df_labels[
+            (df_labels["nse_symbol"].fillna("").str.upper() == url_upper)
+            | (df_labels["bse_code"].fillna("").astype(str).str.strip() == url_company)
+            | (df_labels["isin"].fillna("").str.upper() == url_upper)
+        ]
+        if not match_df.empty:
+            resolved_url_key = str(match_df["company_key"].iloc[0])
+
+# Track last applied URL param so clicking a new Full link always switches companies,
+# while changing the selectbox manually keeps working normally.
+if resolved_url_key and st.session_state.get("_cd_last_url_company") != resolved_url_key:
+    st.session_state["company"] = resolved_url_key
+    st.session_state["selected_company_key"] = resolved_url_key
+    st.session_state["_cd_last_url_company"] = resolved_url_key
+elif "company" not in st.session_state:
+    preselected = st.session_state.get("selected_company_key")
+    if preselected in keys:
+        st.session_state["company"] = preselected
+    else:
+        st.session_state["company"] = keys[0]
+
+def _sync_company_query_param() -> None:
+    chosen = st.session_state.get("company")
+    if chosen in keys:
+        st.session_state["selected_company_key"] = chosen
+        st.session_state["_cd_last_url_company"] = chosen
+        st.query_params["company"] = chosen
 
 ctrl_c1, ctrl_c2 = st.columns([4, 1], vertical_alignment="bottom")
 selected_key = ctrl_c1.selectbox(
@@ -42,9 +74,12 @@ selected_key = ctrl_c1.selectbox(
     options=keys,
     format_func=lambda k: labels_map.get(k, k),
     key="company",
-    bind="query-params",
+    on_change=_sync_company_query_param,
 )
 st.session_state["selected_company_key"] = selected_key
+if st.query_params.get("company") != selected_key:
+    st.query_params["company"] = selected_key
+    st.session_state["_cd_last_url_company"] = selected_key
 
 row = df[df["company_key"] == selected_key].iloc[0].to_dict()
 
@@ -95,9 +130,40 @@ with st.container(border=True):
     ui_utils.render_5y_price_trend_section(row, compact=False, key_prefix="cd")
 
 # 12+ Metrics Grid
+cd_yf_tk = ui_utils.build_yf_ticker(row.get("nse_symbol"), row.get("bse_code"))
+cd_quotes, cd_fetched_at = ui_utils.cached_live_quotes((cd_yf_tk,)) if cd_yf_tk else ({}, "")
+cd_q = cd_quotes.get(cd_yf_tk) if cd_yf_tk else None
+cd_sig = ui_utils.cached_batch_signals((cd_yf_tk,)).get(cd_yf_tk) if cd_yf_tk else None
+if cd_sig:
+    cd_act = str(cd_sig["action"])
+    cd_sc = int(cd_sig["score"])
+    if cd_act == "BUY":
+        st.markdown(f":green-badge[:material/trending_up: Signal: BUY ({cd_sc}/100)] *Educational technical indicator only*")
+    elif cd_act == "SELL":
+        st.markdown(f":red-badge[:material/trending_down: Signal: SELL ({cd_sc}/100)] *Educational technical indicator only*")
+    else:
+        st.markdown(f":orange-badge[:material/swap_horiz: Signal: HOLD ({cd_sc}/100)] *Educational technical indicator only*")
+cd_price_val = cd_q["price"] if cd_q else row.get("current_price")
+cd_delta: float | str | None = None
+cd_delta_desc: str | None = None
+if cd_q is not None:
+    if cd_q["pct_change"] == 0:
+        cd_delta = 0
+        cd_delta_desc = f"Flat vs ₹{cd_q['prev_close']:,.2f} · {cd_fetched_at}"
+    else:
+        cd_delta = f"{cd_q['pct_change']:+.2f}%"
+        cd_delta_desc = f"vs ₹{cd_q['prev_close']:,.2f} · {cd_fetched_at}"
+
 with st.grid(4, gap="medium", row_height=115):
     st.metric("Market cap", ui_utils.fmt_cr(row.get("market_cap_cr")), border=True, height="stretch")
-    st.metric("Current price", ui_utils.fmt_num(row.get("current_price"), prefix="₹"), border=True, height="stretch")
+    st.metric(
+        "Live price" if cd_q else "Current price",
+        ui_utils.fmt_num(cd_price_val, prefix="₹"),
+        delta=cd_delta,
+        delta_description=cd_delta_desc,
+        border=True,
+        height="stretch",
+    )
     st.metric("EPS", ui_utils.fmt_num(row.get("eps"), prefix="₹"), border=True, height="stretch")
     st.metric("Operating profit margin", ui_utils.fmt_num(row.get("opm_pct"), suffix="%"), border=True, height="stretch")
 

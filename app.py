@@ -22,6 +22,11 @@ pages = [
         icon=":material/bolt:",
     ),
     st.Page(
+        "app_pages/paper_wallet.py",
+        title="Paper wallet",
+        icon=":material/account_balance_wallet:",
+    ),
+    st.Page(
         "app_pages/company_detail.py",
         title="Company deep dive",
         icon=":material/monitoring:",

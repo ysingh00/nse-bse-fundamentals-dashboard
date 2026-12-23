@@ -16,6 +16,7 @@ __pycache__/
 
 # SQLite raw DB & transient WAL/SHM sidecars (track compressed fundamentals.db.gz for GitHub/Cloud)
 data/fundamentals.db
+data/paper_wallet.db
 data/*.db-wal
 data/*.db-shm
 data/*.db-journal

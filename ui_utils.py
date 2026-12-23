@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -55,6 +56,289 @@ def cached_stock_institutional_activity(
         bse_code=bse_code or None,
         isin=isin or None,
     )
+
+
+def build_yf_ticker(nse_symbol: Any, bse_code: Any) -> str:
+    """Return a Yahoo Finance ticker (.NS preferred, else .BO) for an equity row."""
+    nse = str(nse_symbol or "").strip().upper()
+    if nse and nse != "NAN":
+        return f"{nse}.NS"
+    bse = str(bse_code or "").strip()
+    if bse.endswith(".0"):
+        bse = bse[:-2]
+    if bse and bse.upper() != "NAN":
+        return f"{bse}.BO"
+    return ""
+
+
+def price_trend_label(pct_change: Any) -> str:
+    """Return a non-color-only up/down indicator label for a % price change."""
+    if pct_change is None or pd.isna(pct_change):
+        return "—"
+    val = float(pct_change)
+    if val > 0:
+        return "▲ Up"
+    if val < 0:
+        return "▼ Down"
+    return "— Flat"
+
+
+@st.cache_data(ttl="60s", max_entries=50)
+def cached_live_quotes(tickers: tuple[str, ...]) -> tuple[dict[str, dict[str, float]], str]:
+    """Fetch latest price, previous close, and % change for a batch of Yahoo Finance tickers."""
+    unique_tickers = list(dict.fromkeys(t for t in tickers if t))
+    fetched_at = datetime.now().strftime("%H:%M:%S")
+    if not unique_tickers:
+        return {}, fetched_at
+
+    quotes: dict[str, dict[str, float]] = {}
+    try:
+        import yfinance as yf
+
+        data = yf.download(
+            unique_tickers,
+            period="5d",
+            interval="1d",
+            progress=False,
+            threads=True,
+            auto_adjust=False,
+        )
+        if data is None or data.empty or "Close" not in data:
+            return {}, fetched_at
+
+        close_df = data["Close"]
+        if isinstance(close_df, pd.Series):
+            series = close_df.dropna()
+            if len(series) >= 1:
+                last_p = float(series.iloc[-1])
+                prev_p = float(series.iloc[-2]) if len(series) >= 2 else last_p
+                chg = last_p - prev_p
+                pct = (chg / prev_p * 100.0) if prev_p > 0 else 0.0
+                quotes[unique_tickers[0]] = {
+                    "price": round(last_p, 2),
+                    "prev_close": round(prev_p, 2),
+                    "change": round(chg, 2),
+                    "pct_change": round(pct, 2),
+                }
+        else:
+            for tk in unique_tickers:
+                if tk not in close_df.columns:
+                    continue
+                series = close_df[tk].dropna()
+                if series.empty:
+                    continue
+                last_p = float(series.iloc[-1])
+                prev_p = float(series.iloc[-2]) if len(series) >= 2 else last_p
+                chg = last_p - prev_p
+                pct = (chg / prev_p * 100.0) if prev_p > 0 else 0.0
+                quotes[tk] = {
+                    "price": round(last_p, 2),
+                    "prev_close": round(prev_p, 2),
+                    "change": round(chg, 2),
+                    "pct_change": round(pct, 2),
+                }
+    except Exception:
+        return quotes, fetched_at
+
+    return quotes, fetched_at
+
+
+def enrich_df_with_live_quotes(
+    df: pd.DataFrame, *, max_symbols: int = 50
+) -> tuple[pd.DataFrame, int, str]:
+    """Attach live_price, price_change_pct, and price_trend columns for the top matching rows."""
+    out = df.copy()
+    if out.empty:
+        out["live_price"] = pd.Series(dtype="float64")
+        out["price_change_pct"] = pd.Series(dtype="float64")
+        out["price_trend"] = pd.Series(dtype="object")
+        return out, 0, ""
+
+    if "nse_symbol" in out.columns:
+        nse_vals = out["nse_symbol"]
+    elif "symbol" in out.columns:
+        nse_vals = out["symbol"]
+    else:
+        nse_vals = [None] * len(out)
+
+    bse_vals = out["bse_code"] if "bse_code" in out.columns else [None] * len(out)
+    fallback_vals = out["current_price"] if "current_price" in out.columns else [None] * len(out)
+
+    had_yf_ticker = "yf_ticker" in out.columns
+    out["yf_ticker"] = [
+        build_yf_ticker(nse, bse)
+        for nse, bse in zip(nse_vals, bse_vals)
+    ]
+
+    # Pick top rows by market cap (or all if <= max_symbols) to keep page loads snappy.
+    if len(out) <= max_symbols:
+        target_tickers = tuple(dict.fromkeys(t for t in out["yf_ticker"] if t))
+    elif "market_cap_cr" in out.columns:
+        ranked = out.sort_values("market_cap_cr", ascending=False, na_position="last")
+        target_tickers = tuple(dict.fromkeys(t for t in ranked["yf_ticker"] if t))[:max_symbols]
+    else:
+        target_tickers = tuple(dict.fromkeys(t for t in out["yf_ticker"] if t))[:max_symbols]
+
+    quotes, fetched_at = cached_live_quotes(target_tickers)
+
+    live_prices: list[float | None] = []
+    pct_changes: list[float | None] = []
+    trends: list[str] = []
+    live_count = 0
+
+    for tk, fallback_p in zip(out["yf_ticker"], fallback_vals):
+        q = quotes.get(tk)
+        if q is not None:
+            live_prices.append(q["price"])
+            pct_changes.append(q["pct_change"])
+            trends.append(price_trend_label(q["pct_change"]))
+            live_count += 1
+        else:
+            fp = float(fallback_p) if fallback_p is not None and pd.notna(fallback_p) else None
+            live_prices.append(fp)
+            pct_changes.append(None)
+            trends.append("—")
+
+    out["live_price"] = live_prices
+    out["price_change_pct"] = pct_changes
+    out["price_trend"] = trends
+    if not had_yf_ticker:
+        out = out.drop(columns=["yf_ticker"], errors="ignore")
+    return out, live_count, fetched_at
+
+
+def apply_price_change_style(styler: Any, cols: Any) -> Any:
+    """Apply green/red text styling for price_change_pct and price_trend on an existing Styler."""
+
+    def _color_pct(val: Any) -> str:
+        if val is None or pd.isna(val):
+            return ""
+        num = float(val)
+        if num > 0:
+            return "color: #16A34A; font-weight: 600;"
+        if num < 0:
+            return "color: #DC2626; font-weight: 600;"
+        return "color: #71727F;"
+
+    def _color_trend(val: Any) -> str:
+        s = str(val or "")
+        if "Up" in s:
+            return "color: #16A34A; font-weight: 600;"
+        if "Down" in s:
+            return "color: #DC2626; font-weight: 600;"
+        return "color: #71727F;"
+
+    col_set = set(cols)
+    if "price_change_pct" in col_set:
+        styler = styler.map(_color_pct, subset=["price_change_pct"])
+    if "price_trend" in col_set:
+        styler = styler.map(_color_trend, subset=["price_trend"])
+    return styler
+
+
+def style_price_change_cells(df: pd.DataFrame) -> Any:
+    """Apply green/red text styling to price_change_pct and price_trend columns only."""
+    return apply_price_change_style(df.style, df.columns)
+
+
+@st.cache_data(ttl="10m", max_entries=30)
+def cached_batch_signals(tickers: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    """Compute BUY / SELL / HOLD indicator verdicts for a batch of Yahoo Finance tickers."""
+    import paper_trading as pt
+
+    unique_tickers = list(dict.fromkeys(t for t in tickers if t))
+    if not unique_tickers:
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        import yfinance as yf
+
+        data = yf.download(
+            unique_tickers,
+            period="1y",
+            interval="1d",
+            progress=False,
+            threads=True,
+            auto_adjust=False,
+            group_by="ticker",
+        )
+        if data is None or data.empty:
+            return out
+
+        for tk in unique_tickers:
+            try:
+                if len(unique_tickers) == 1:
+                    sub = data
+                elif isinstance(data.columns, pd.MultiIndex) and tk in data.columns.get_level_values(0):
+                    sub = data[tk]
+                else:
+                    continue
+                if sub is None or sub.empty or "Close" not in sub.columns:
+                    continue
+                sub = sub.dropna(subset=["Close"])
+                if len(sub) < 30:
+                    continue
+                _, info = pt.compute_trading_indicators(sub)
+                score = int(info.get("score", 50))
+                if score >= 60:
+                    action = "BUY"
+                elif score <= 40:
+                    action = "SELL"
+                else:
+                    action = "HOLD"
+                out[tk] = {"action": action, "score": score, "verdict": info.get("verdict", action)}
+            except Exception:
+                continue
+    except Exception:
+        return out
+    return out
+
+
+def enrich_df_with_action_signals(
+    df: pd.DataFrame, *, max_symbols: int = 50
+) -> pd.DataFrame:
+    """Attach action_signal (BUY/SELL/HOLD), action_badge list, and signal_score to a stock df."""
+    out = df.copy()
+    if out.empty:
+        out["action_signal"] = pd.Series(dtype="object")
+        out["action_badge"] = pd.Series(dtype="object")
+        out["signal_score"] = pd.Series(dtype="float64")
+        return out
+
+    if "yf_ticker" in out.columns:
+        tk_vals = out["yf_ticker"].fillna("").astype(str).tolist()
+    else:
+        if "nse_symbol" in out.columns:
+            nse_vals = out["nse_symbol"]
+        elif "symbol" in out.columns:
+            nse_vals = out["symbol"]
+        else:
+            nse_vals = [None] * len(out)
+        bse_vals = out["bse_code"] if "bse_code" in out.columns else [None] * len(out)
+        tk_vals = [build_yf_ticker(n, b) for n, b in zip(nse_vals, bse_vals)]
+
+    target_tickers = tuple(dict.fromkeys(t for t in tk_vals if t))[:max_symbols]
+    sigs = cached_batch_signals(target_tickers)
+
+    actions: list[str] = []
+    badges: list[list[str]] = []
+    scores: list[int | None] = []
+    for tk in tk_vals:
+        s = sigs.get(tk)
+        if s:
+            actions.append(str(s["action"]))
+            badges.append([str(s["action"])])
+            scores.append(int(s["score"]))
+        else:
+            actions.append("HOLD")
+            badges.append(["HOLD"])
+            scores.append(None)
+
+    out["action_signal"] = actions
+    out["action_badge"] = badges
+    out["signal_score"] = scores
+    return out
 
 
 def get_app_origin() -> str:
@@ -354,9 +638,30 @@ def company_snapshot_drawer(row_dict: dict[str, Any]) -> None:
         f"Sector: {row_dict.get('sector') or row_dict.get('industry') or '—'}"
     )
 
+    yf_tk = build_yf_ticker(row_dict.get("nse_symbol"), row_dict.get("bse_code"))
+    live_quotes, fetched_at = cached_live_quotes((yf_tk,)) if yf_tk else ({}, "")
+    q = live_quotes.get(yf_tk) if yf_tk else None
+    display_price = q["price"] if q else row_dict.get("current_price")
+    delta_val: float | str | None = None
+    delta_desc: str | None = None
+    if q is not None:
+        if q["pct_change"] == 0:
+            delta_val = 0
+            delta_desc = f"Flat vs ₹{q['prev_close']:,.2f} · {fetched_at}"
+        else:
+            delta_val = f"{q['pct_change']:+.2f}%"
+            delta_desc = f"vs ₹{q['prev_close']:,.2f} · {fetched_at}"
+
     with st.grid(3, gap="small", row_height=105):
         st.metric("Market cap", fmt_cr(row_dict.get("market_cap_cr")), border=True, height="stretch")
-        st.metric("Current price", fmt_num(row_dict.get("current_price"), prefix="₹"), border=True, height="stretch")
+        st.metric(
+            "Live price" if q else "Current price",
+            fmt_num(display_price, prefix="₹"),
+            delta=delta_val,
+            delta_description=delta_desc,
+            border=True,
+            height="stretch",
+        )
         st.metric("EPS", fmt_num(row_dict.get("eps"), prefix="₹"), border=True, height="stretch")
         st.metric("P/E ratio", fmt_num(row_dict.get("pe_ratio"), suffix="x"), border=True, height="stretch")
         st.metric("P/B ratio", fmt_num(row_dict.get("pb_ratio"), suffix="x"), border=True, height="stretch")

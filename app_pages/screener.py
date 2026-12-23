@@ -12,6 +12,7 @@ FILTER_DEFAULTS: dict[str, object] = {
     "scr_search": "",
     "scr_exchange": "All exchanges",
     "scr_enriched_only": True,
+    "scr_live_quotes": True,
     "scr_sectors": [],
     "scr_mcap_min": None,
     "scr_eps_min": None,
@@ -221,12 +222,44 @@ with st.grid(4, gap="medium", row_height=120):
 
 # Main Screener Table
 with st.container(border=True):
+    live_enabled = bool(st.session_state.get("scr_live_quotes", True))
+    live_count = 0
+    fetched_at = ""
+    table_source_df = df
+
+    if not df.empty and live_enabled:
+        table_source_df, live_count, fetched_at = ui_utils.enrich_df_with_live_quotes(
+            df, max_symbols=50
+        )
+        table_source_df = ui_utils.enrich_df_with_action_signals(table_source_df, max_symbols=50)
+
+    base_caption = f"Showing {len(df):,} companies. Click Open (↗) on any row for the full 5Y trend report, or Inspect for a quick drawer."
+    if live_enabled and not df.empty:
+        if live_count > 0:
+            base_caption += f" Live quotes updated {fetched_at} ({live_count} of {min(len(df), 50)} top-mcap rows; others show synced price)."
+        else:
+            base_caption += " Live quotes unavailable right now; showing last synced prices."
+
     tbl_ctrl = ui_utils.card_header(
         "Screened equities",
-        f"Showing {len(df):,} companies. Click Open (↗) on any row to launch its complete profile & 5-year price trend in a new window, or Inspect for a quick drawer.",
+        base_caption,
         certified=True,
     )
-    csv_bytes = df.drop(columns=["sync_error"], errors="ignore").to_csv(index=False).encode("utf-8")
+    tbl_ctrl.toggle(
+        "Live quotes",
+        key="scr_live_quotes",
+        help="Fetch latest prices, % change, and up/down indicators from Yahoo Finance (top 50 by market cap, cached 60s).",
+    )
+    if tbl_ctrl.button(
+        "Refresh quotes",
+        icon=":material/refresh:",
+        type="tertiary",
+        width="content",
+        disabled=not live_enabled,
+    ):
+        ui_utils.cached_live_quotes.clear()
+        st.rerun()
+    csv_bytes = table_source_df.drop(columns=["sync_error"], errors="ignore").to_csv(index=False).encode("utf-8")
     tbl_ctrl.download_button(
         "Export CSV",
         data=csv_bytes,
@@ -240,7 +273,15 @@ with st.container(border=True):
     if df.empty:
         st.info("No companies match the current filters. Try relaxing thresholds or toggling 'Only enriched companies'.", icon=":material/info:")
     else:
-        display_df = df.reset_index(drop=True).copy()
+        display_df = table_source_df.reset_index(drop=True).copy()
+        if "live_price" not in display_df.columns:
+            display_df["live_price"] = display_df["current_price"]
+        if "price_change_pct" not in display_df.columns:
+            display_df["price_change_pct"] = pd.Series([None] * len(display_df), dtype="float64")
+        if "price_trend" not in display_df.columns:
+            display_df["price_trend"] = "—"
+        if "action_badge" not in display_df.columns:
+            display_df["action_badge"] = [["HOLD"] for _ in range(len(display_df))]
         display_df.insert(0, "open_report", display_df["company_key"].map(ui_utils.build_company_detail_url))
         display_df.insert(1, "inspect", ":material/visibility: Quick")
 
@@ -249,11 +290,14 @@ with st.container(border=True):
             "inspect",
             "company_name",
             "nse_symbol",
+            "market_cap_cr",
+            "live_price",
+            "price_change_pct",
+            "price_trend",
+            "action_badge",
             "bse_code",
             "exchanges",
             "sector",
-            "market_cap_cr",
-            "current_price",
             "eps",
             "revenue_growth_yoy",
             "net_profit_growth_yoy",
@@ -269,16 +313,17 @@ with st.container(border=True):
             "data_sources",
         ]
         table_view = display_df[cols_to_show]
+        styled_table = ui_utils.style_price_change_cells(table_view)
 
         def _handle_inspect_click() -> None:
             pass
 
         st.dataframe(
-            table_view,
+            styled_table,
             height=480,
             hide_index=True,
             key="screener_main_df",
-            alt="Filtered NSE and BSE listed companies with all 12 financial metrics and new-window full report links",
+            alt="Filtered NSE and BSE listed companies with live price, percentage change, up or down indicator, 12 financial metrics, and full report links",
             column_config={
                 "open_report": st.column_config.LinkColumn(
                     "Full",
@@ -300,7 +345,16 @@ with st.container(border=True):
                 "exchanges": st.column_config.TextColumn("Exchange", width="small"),
                 "sector": st.column_config.TextColumn("Sector", width="medium"),
                 "market_cap_cr": st.column_config.NumberColumn("Mkt cap (₹ Cr)", format="%,.0f"),
-                "current_price": st.column_config.NumberColumn("Price (₹)", format="₹%,.2f"),
+                "live_price": st.column_config.NumberColumn("Live price (₹)", format="₹%,.2f"),
+                "price_change_pct": st.column_config.NumberColumn("Change %", format="%+.2f%%"),
+                "price_trend": st.column_config.TextColumn("Up / Down", width="small"),
+                "action_badge": st.column_config.MultiselectColumn(
+                    "Signal",
+                    options=["BUY", "HOLD", "SELL"],
+                    color=["green", "orange", "red"],
+                    help="Technical indicator prediction (EMA20/DMA50/DMA200, RSI, MACD, Bollinger Bands, Volume)",
+                    width="small",
+                ),
                 "eps": st.column_config.NumberColumn("EPS (₹)", format="₹%.2f"),
                 "revenue_growth_yoy": st.column_config.NumberColumn("Rev growth %", format="%.1f%%"),
                 "net_profit_growth_yoy": st.column_config.NumberColumn("Profit growth %", format="%.1f%%"),

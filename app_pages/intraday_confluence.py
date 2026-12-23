@@ -477,7 +477,9 @@ with st.container(border=True):
             icon=":material/filter_list_off:",
         )
     else:
-        display_df = filtered.copy()
+        display_df, _, _ = ui_utils.enrich_df_with_live_quotes(filtered, max_symbols=50)
+        display_df = ui_utils.enrich_df_with_action_signals(display_df, max_symbols=50)
+        display_df["bsh_badge"] = display_df["action_badge"]
         display_df["live_ltp"] = display_df["yf_ticker"].map(lambda t: tech_cache.get(t, {}).get("live_ltp"))
         display_df["live_vwap"] = display_df["yf_ticker"].map(lambda t: tech_cache.get(t, {}).get("vwap"))
         display_df["vs_live_vwap"] = display_df["yf_ticker"].map(lambda t: tech_cache.get(t, {}).get("vs_vwap_pct"))
@@ -497,13 +499,16 @@ with st.container(border=True):
             "open_report",
             "symbol",
             "company_name",
+            "live_price",
+            "price_change_pct",
+            "price_trend",
+            "bsh_badge",
             "grade_badge",
             "confluence_score",
             "direction_badge",
             "signal_badge",
             "inst_net_cr",
             "buy_vwap",
-            "current_price",
             "cmp_vs_buy_vwap_pct",
             "live_vwap",
             "rsi14",
@@ -524,6 +529,7 @@ with st.container(border=True):
             .map(_style_vol_spike, subset=["vol_spike_x"])
             .map(_style_quality_pct, subset=["roe", "net_profit_growth_yoy"])
         )
+        styled_watchlist = ui_utils.apply_price_change_style(styled_watchlist, show_cols)
 
         st.dataframe(
             styled_watchlist,
@@ -539,6 +545,16 @@ with st.container(border=True):
                 ),
                 "symbol": st.column_config.TextColumn("Symbol", pinned=True, width="small"),
                 "company_name": st.column_config.TextColumn("Company", width="medium"),
+                "live_price": st.column_config.NumberColumn("Live price (₹)", format="₹%,.2f"),
+                "price_change_pct": st.column_config.NumberColumn("Change %", format="%+.2f%%"),
+                "price_trend": st.column_config.TextColumn("Up / Down", width="small"),
+                "bsh_badge": st.column_config.MultiselectColumn(
+                    "Signal",
+                    options=["BUY", "HOLD", "SELL"],
+                    color=["green", "orange", "red"],
+                    help="Technical indicator prediction (EMA20/DMA50/DMA200, RSI, MACD, Bollinger Bands, Volume)",
+                    width="small",
+                ),
                 "grade_badge": st.column_config.MultiselectColumn(
                     "Grade",
                     options=GRADE_OPTIONS,
@@ -565,7 +581,6 @@ with st.container(border=True):
                 ),
                 "inst_net_cr": st.column_config.NumberColumn("Inst. Net", format="₹%.1f Cr"),
                 "buy_vwap": st.column_config.NumberColumn("Deal VWAP", format="₹%.2f"),
-                "current_price": st.column_config.NumberColumn("DB CMP", format="₹%.2f"),
                 "cmp_vs_buy_vwap_pct": st.column_config.NumberColumn("vs Deal VWAP", format="%.1f%%"),
                 "live_vwap": st.column_config.NumberColumn("5m VWAP", format="₹%.2f"),
                 "rsi14": st.column_config.NumberColumn("5m RSI", format="%.1f"),
@@ -900,25 +915,30 @@ if bottom_view == "Promoter pledge alerts":
         if pledge_alerts_df.empty:
             st.info("No liquid promoter pledge/unpledge disclosures found in the connected window.", icon=":material/info:")
         else:
-            pl_show = pledge_alerts_df.head(30).copy()
+            pl_show, _, _ = ui_utils.enrich_df_with_live_quotes(pledge_alerts_df.head(30), max_symbols=30)
+            pl_show = ui_utils.enrich_df_with_action_signals(pl_show, max_symbols=30)
+            pl_show["bsh_badge"] = pl_show["action_badge"]
             pl_show["action_badge"] = pl_show["action_type"].map(lambda v: [str(v)] if pd.notna(v) else [])
+            pl_cols = [
+                "trans_date",
+                "exchange",
+                "nse_symbol",
+                "company_name",
+                "live_price",
+                "price_change_pct",
+                "price_trend",
+                "bsh_badge",
+                "action_badge",
+                "disclosures",
+                "total_pct_equity",
+                "post_pledge_pct",
+                "market_cap_cr",
+                "pct_from_52w_high",
+                "roe",
+            ]
+            styled_pl = ui_utils.style_price_change_cells(pl_show[pl_cols])
             st.dataframe(
-                pl_show[
-                    [
-                        "trans_date",
-                        "exchange",
-                        "nse_symbol",
-                        "company_name",
-                        "action_badge",
-                        "disclosures",
-                        "total_pct_equity",
-                        "post_pledge_pct",
-                        "market_cap_cr",
-                        "current_price",
-                        "pct_from_52w_high",
-                        "roe",
-                    ]
-                ],
+                styled_pl,
                 hide_index=True,
                 height=300,
                 column_config={
@@ -926,6 +946,16 @@ if bottom_view == "Promoter pledge alerts":
                     "exchange": st.column_config.TextColumn("Exch"),
                     "nse_symbol": st.column_config.TextColumn("Symbol", pinned=True),
                     "company_name": st.column_config.TextColumn("Company"),
+                    "live_price": st.column_config.NumberColumn("Live price (₹)", format="₹%,.2f"),
+                    "price_change_pct": st.column_config.NumberColumn("Change %", format="%+.2f%%"),
+                    "price_trend": st.column_config.TextColumn("Up / Down", width="small"),
+                    "bsh_badge": st.column_config.MultiselectColumn(
+                        "Signal",
+                        options=["BUY", "HOLD", "SELL"],
+                        color=["green", "orange", "red"],
+                        help="Technical indicator prediction (EMA20/DMA50/DMA200, RSI, MACD, Bollinger Bands, Volume)",
+                        width="small",
+                    ),
                     "action_badge": st.column_config.MultiselectColumn(
                         "Action",
                         options=PLEDGE_ACTION_OPTIONS,
@@ -935,11 +965,10 @@ if bottom_view == "Promoter pledge alerts":
                     "total_pct_equity": st.column_config.NumberColumn("Equity %", format="%.2f%%"),
                     "post_pledge_pct": st.column_config.NumberColumn("Post Pledge %", format="%.2f%%"),
                     "market_cap_cr": st.column_config.NumberColumn("Mkt Cap", format="₹%,.0f Cr"),
-                    "current_price": st.column_config.NumberColumn("CMP", format="₹%.2f"),
                     "pct_from_52w_high": st.column_config.NumberColumn("vs 52W Hi", format="%.1f%%"),
                     "roe": st.column_config.NumberColumn("ROE", format="%.1f%%"),
                 },
-                alt="Recent promoter pledge and unpledge disclosures with color-coded actions for liquid stocks above 1000 crore market cap",
+                alt="Recent promoter pledge and unpledge disclosures with live prices, percentage change, up or down indicators, and color-coded actions",
             )
 else:
     with st.container(border=True):
@@ -953,24 +982,31 @@ else:
         if traps_df.empty:
             st.info("No trap or churn stocks detected in the current dataset.", icon=":material/check_circle:")
         else:
-            traps_show = traps_df[
-                [
-                    "symbol",
-                    "company_name",
-                    "flow_bias",
-                    "gross_value_cr",
-                    "net_value_cr",
-                    "prop_share_pct",
-                    "market_cap_cr",
-                    "roe",
-                    "risk_flags",
-                    "top_clients",
-                ]
-            ].head(30)
+            traps_enriched, _, _ = ui_utils.enrich_df_with_live_quotes(traps_df.head(30), max_symbols=30)
+            traps_enriched = ui_utils.enrich_df_with_action_signals(traps_enriched, max_symbols=30)
+            traps_enriched["bsh_badge"] = traps_enriched["action_badge"]
+            traps_cols = [
+                "symbol",
+                "company_name",
+                "live_price",
+                "price_change_pct",
+                "price_trend",
+                "bsh_badge",
+                "flow_bias",
+                "gross_value_cr",
+                "net_value_cr",
+                "prop_share_pct",
+                "market_cap_cr",
+                "roe",
+                "risk_flags",
+                "top_clients",
+            ]
+            traps_show = traps_enriched[traps_cols]
             styled_traps = (
                 traps_show.style.map(_style_signed_flow, subset=["net_value_cr"])
                 .map(_style_quality_pct, subset=["roe"])
             )
+            styled_traps = ui_utils.apply_price_change_style(styled_traps, traps_cols)
             st.dataframe(
                 styled_traps,
                 hide_index=True,
@@ -978,6 +1014,16 @@ else:
                 column_config={
                     "symbol": st.column_config.TextColumn("Symbol", pinned=True),
                     "company_name": st.column_config.TextColumn("Company"),
+                    "live_price": st.column_config.NumberColumn("Live price (₹)", format="₹%,.2f"),
+                    "price_change_pct": st.column_config.NumberColumn("Change %", format="%+.2f%%"),
+                    "price_trend": st.column_config.TextColumn("Up / Down", width="small"),
+                    "bsh_badge": st.column_config.MultiselectColumn(
+                        "Signal",
+                        options=["BUY", "HOLD", "SELL"],
+                        color=["green", "orange", "red"],
+                        help="Technical indicator prediction (EMA20/DMA50/DMA200, RSI, MACD, Bollinger Bands, Volume)",
+                        width="small",
+                    ),
                     "flow_bias": st.column_config.TextColumn("Deal Bias"),
                     "gross_value_cr": st.column_config.NumberColumn("Gross Val", format="₹%,.1f Cr"),
                     "net_value_cr": st.column_config.NumberColumn("Net Val", format="₹%,.1f Cr"),
@@ -987,5 +1033,5 @@ else:
                     "risk_flags": st.column_config.TextColumn("Why avoided"),
                     "top_clients": st.column_config.TextColumn("Top clients"),
                 },
-                alt="Stocks excluded from the watchlist due to two-way prop desk churn or weak fundamentals",
+                alt="Stocks excluded from the watchlist with live price, percentage change, up or down indicator, and trap reasons",
             )
