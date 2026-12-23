@@ -69,17 +69,32 @@ _UNPACK_LOCK = threading.Lock()
 
 
 def ensure_db_unpacked(db_path: Path | None = None) -> None:
-    """Thread-safely decompress fundamentals.db.gz into fundamentals.db when missing or newer."""
+    """Thread-safely decompress <name>.db.gz into <name>.db when missing, empty/corrupt, or older."""
     target = db_path or DB_PATH
     gz_path = target.with_suffix(target.suffix + ".gz")
     if not gz_path.exists():
         return
     with _UNPACK_LOCK:
-        if not target.exists() or (gz_path.stat().st_mtime > target.stat().st_mtime + 2.0):
+        gz_stat = gz_path.stat()
+        needs_unpack = (
+            not target.exists()
+            or target.stat().st_size < gz_stat.st_size
+            or (gz_stat.st_mtime > target.stat().st_mtime + 2.0)
+        )
+        if needs_unpack:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = target.with_suffix(".db.unpacking")
             with gzip.open(gz_path, "rb") as src, tmp_path.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
+            # Clear stale WAL/SHM/journal sidecars from any previous empty DB before swapping in snapshot
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(str(target) + suffix)
+                if sidecar.exists():
+                    try:
+                        sidecar.unlink()
+                    except OSError:
+                        pass
+            os.utime(tmp_path, None)
             os.replace(tmp_path, target)
 
 
