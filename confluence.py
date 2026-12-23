@@ -138,6 +138,13 @@ def find_fii_dii_db_path(override_path: str | Path | None = None) -> Path | None
     for path in candidates:
         if path.exists() and path.is_file():
             return path
+
+    # Cloud fallback: unpack bundled compressed snapshot data/nse_dashboard.db.gz
+    bundled_target = BASE_DIR / "data" / "nse_dashboard.db"
+    if bundled_target.with_suffix(bundled_target.suffix + ".gz").exists():
+        db.ensure_db_unpacked(bundled_target)
+        if bundled_target.exists() and bundled_target.is_file():
+            return bundled_target
     return None
 
 
