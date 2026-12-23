@@ -223,7 +223,7 @@ with st.grid(4, gap="medium", row_height=120):
 with st.container(border=True):
     tbl_ctrl = ui_utils.card_header(
         "Screened equities",
-        f"Showing {len(df):,} companies. Click Inspect on any row to view full fundamental snapshot.",
+        f"Showing {len(df):,} companies. Click Open (↗) on any row to launch its complete profile & 5-year price trend in a new window, or Inspect for a quick drawer.",
         certified=True,
     )
     csv_bytes = df.drop(columns=["sync_error"], errors="ignore").to_csv(index=False).encode("utf-8")
@@ -241,9 +241,11 @@ with st.container(border=True):
         st.info("No companies match the current filters. Try relaxing thresholds or toggling 'Only enriched companies'.", icon=":material/info:")
     else:
         display_df = df.reset_index(drop=True).copy()
-        display_df.insert(0, "inspect", ":material/visibility: Inspect")
+        display_df.insert(0, "open_report", display_df["company_key"].map(ui_utils.build_company_detail_url))
+        display_df.insert(1, "inspect", ":material/visibility: Quick")
 
         cols_to_show = [
+            "open_report",
             "inspect",
             "company_name",
             "nse_symbol",
@@ -276,10 +278,17 @@ with st.container(border=True):
             height=480,
             hide_index=True,
             key="screener_main_df",
-            alt="Filtered NSE and BSE listed companies with all 12 financial metrics",
+            alt="Filtered NSE and BSE listed companies with all 12 financial metrics and new-window full report links",
             column_config={
+                "open_report": st.column_config.LinkColumn(
+                    "Full",
+                    display_text=":material/open_in_new:",
+                    help="Open complete company report & 5-year price trend in a new browser tab/window",
+                    pinned=True,
+                    width="small",
+                ),
                 "inspect": st.column_config.ButtonColumn(
-                    "Action",
+                    "Quick",
                     key="screener_inspect_btn",
                     type="tertiary",
                     pinned=True,

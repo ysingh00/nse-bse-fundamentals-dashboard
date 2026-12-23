@@ -1026,3 +1026,201 @@ def calculate_position_plan(
         "actual_risk": round(actual_risk, 2),
         "expected_reward": round(expected_reward, 2),
     }
+
+
+def compute_5y_price_metrics(hist_df: pd.DataFrame, ticker_used: str = "") -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Compute 50/200 DMA, multi-horizon returns, CAGR, and trend regime on daily OHLCV history."""
+    if hist_df is None or hist_df.empty:
+        return pd.DataFrame(), {"status": "No price history", "ticker": ticker_used}
+
+    df = hist_df.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [c[0] for c in df.columns]
+    df = df.rename(columns={c: str(c).strip().title() for c in df.columns})
+    if "Close" not in df.columns:
+        return pd.DataFrame(), {"status": "Incomplete price history", "ticker": ticker_used}
+
+    df = df.dropna(subset=["Close"]).copy()
+    if df.empty:
+        return pd.DataFrame(), {"status": "No valid close prices", "ticker": ticker_used}
+
+    idx = pd.to_datetime(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    df.index = idx
+    df = df.sort_index()
+
+    close = df["Close"].astype(float)
+    df["dma50"] = close.rolling(50, min_periods=10).mean()
+    df["dma200"] = close.rolling(200, min_periods=30).mean()
+
+    latest_close = float(close.iloc[-1])
+    first_close = float(close.iloc[0])
+    start_dt = df.index[0]
+    end_dt = df.index[-1]
+    days_span = max(1, (end_dt - start_dt).days)
+    years_span = days_span / 365.25
+
+    total_ret_pct = ((latest_close - first_close) / first_close * 100.0) if first_close > 0 else 0.0
+    if years_span >= 0.5 and first_close > 0 and latest_close > 0:
+        cagr_pct: float | None = ((latest_close / first_close) ** (1.0 / years_span) - 1.0) * 100.0
+    else:
+        cagr_pct = None
+
+    def _horizon_return(lookback_days: int) -> float | None:
+        cutoff = end_dt - pd.Timedelta(days=lookback_days)
+        sub = df[df.index >= cutoff]
+        if len(sub) < 2 or float(sub["Close"].iloc[0]) <= 0:
+            return None
+        # Only report horizon return if series covers at least ~80% of the requested horizon
+        actual_days = (end_dt - sub.index[0]).days
+        if actual_days < lookback_days * 0.75:
+            return None
+        base = float(sub["Close"].iloc[0])
+        return round((latest_close - base) / base * 100.0, 1)
+
+    high_col = df["High"].astype(float) if "High" in df.columns else close
+    low_col = df["Low"].astype(float) if "Low" in df.columns else close
+    period_high = float(high_col.max())
+    period_low = float(low_col.min())
+    pct_from_high = ((latest_close - period_high) / period_high * 100.0) if period_high > 0 else 0.0
+
+    dma50_val = float(df["dma50"].iloc[-1]) if pd.notna(df["dma50"].iloc[-1]) else None
+    dma200_val = float(df["dma200"].iloc[-1]) if pd.notna(df["dma200"].iloc[-1]) else None
+
+    if dma50_val is not None and dma200_val is not None:
+        if latest_close > dma50_val and latest_close > dma200_val and dma50_val >= dma200_val:
+            trend_label = "Strong uptrend (Above 50 & 200 DMA)"
+        elif latest_close > dma200_val:
+            trend_label = "Uptrend pullback (Above 200 DMA)"
+        elif latest_close > dma50_val:
+            trend_label = "Early recovery (Above 50 DMA)"
+        else:
+            trend_label = "Downtrend (Below 50 & 200 DMA)"
+    elif dma50_val is not None:
+        trend_label = "Above 50 DMA" if latest_close >= dma50_val else "Below 50 DMA"
+    else:
+        trend_label = "Short trading history"
+
+    out = pd.DataFrame(
+        {
+            "date": df.index.strftime("%Y-%m-%d"),
+            "Close": close.round(2).values,
+            "DMA 50": df["dma50"].round(2).values,
+            "DMA 200": df["dma200"].round(2).values,
+            "Volume": df["Volume"].fillna(0).astype(float).values if "Volume" in df.columns else 0.0,
+        }
+    )
+
+    summary = {
+        "status": "OK",
+        "ticker": ticker_used,
+        "start_date": start_dt.strftime("%Y-%m-%d"),
+        "end_date": end_dt.strftime("%Y-%m-%d"),
+        "years_covered": round(years_span, 1),
+        "latest_close": round(latest_close, 2),
+        "period_high": round(period_high, 2),
+        "period_low": round(period_low, 2),
+        "pct_from_high": round(pct_from_high, 1),
+        "return_total_pct": round(total_ret_pct, 1),
+        "cagr_pct": round(cagr_pct, 1) if cagr_pct is not None else None,
+        "return_1y_pct": _horizon_return(365),
+        "return_3y_pct": _horizon_return(365 * 3),
+        "dma50": round(dma50_val, 2) if dma50_val is not None else None,
+        "dma200": round(dma200_val, 2) if dma200_val is not None else None,
+        "trend_label": trend_label,
+    }
+    return out, summary
+
+
+def fetch_5y_price_history(
+    nse_symbol: str | None = None,
+    bse_code: str | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Fetch up to 5 years of daily price history from Yahoo Finance (.NS then .BO fallback)."""
+    candidates: list[str] = []
+    if nse_symbol and str(nse_symbol).strip():
+        candidates.append(f"{str(nse_symbol).strip().upper()}.NS")
+    if bse_code and str(bse_code).strip():
+        candidates.append(f"{str(bse_code).strip()}.BO")
+
+    if not candidates:
+        return pd.DataFrame(), {"status": "No NSE/BSE ticker symbol available", "ticker": ""}
+
+    last_err = "No Yahoo Finance data"
+    try:
+        import yfinance as yf
+
+        for ticker in candidates:
+            try:
+                hist = yf.Ticker(ticker).history(period="5y", interval="1d", auto_adjust=True, timeout=6)
+                if hist is not None and not hist.empty:
+                    return compute_5y_price_metrics(hist, ticker_used=ticker)
+            except Exception as exc:
+                last_err = f"Fetch error ({type(exc).__name__})"
+    except Exception as exc:
+        last_err = f"Yahoo Finance unavailable ({type(exc).__name__})"
+
+    return pd.DataFrame(), {"status": last_err, "ticker": candidates[0]}
+
+
+def load_stock_institutional_activity(
+    nse_symbol: str | None = None,
+    bse_code: str | None = None,
+    isin: str | None = None,
+    fii_db_path: Path | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Load recent bulk/block deals and promoter pledges for a single company from nse_dashboard.db."""
+    empty = {"deals": pd.DataFrame(), "pledges": pd.DataFrame()}
+    resolved = fii_db_path or find_fii_dii_db_path()
+    if not resolved or not resolved.exists():
+        return empty
+
+    sym = str(nse_symbol or "").strip().upper()
+    bse = str(bse_code or "").strip().upper()
+    isin_clean = str(isin or "").strip().upper()
+
+    conn = sqlite3.connect(str(resolved), timeout=15.0)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        deal_frames: list[pd.DataFrame] = []
+        if "large_deals" in tables and sym:
+            df_n = pd.read_sql_query(
+                "SELECT 'NSE' AS exchange, trade_date, deal_type, client_name, buy_sell, quantity, price, value_cr "
+                "FROM large_deals WHERE UPPER(symbol) = ? ORDER BY trade_date DESC, value_cr DESC",
+                conn,
+                params=(sym,),
+            )
+            if not df_n.empty:
+                deal_frames.append(df_n)
+        if "bse_large_deals" in tables and (sym or bse):
+            df_b = pd.read_sql_query(
+                "SELECT 'BSE' AS exchange, trade_date, deal_type, client_name, buy_sell, quantity, price, value_cr "
+                "FROM bse_large_deals WHERE UPPER(symbol) = ? OR UPPER(security_code) = ? "
+                "ORDER BY trade_date DESC, value_cr DESC",
+                conn,
+                params=(sym, bse),
+            )
+            if not df_b.empty:
+                deal_frames.append(df_b)
+
+        pledge_frames: list[pd.DataFrame] = []
+        if isin_clean:
+            for exch, tbl in (("NSE", "nse_promoter_pledges"), ("BSE", "promoter_pledges")):
+                if tbl in tables:
+                    df_p = pd.read_sql_query(
+                        f"SELECT '{exch}' AS exchange, trans_date, promoter_name, action_type, quantity, pct_equity, post_pledge_pct, lender "
+                        f"FROM {tbl} WHERE UPPER(TRIM(isin)) = ? ORDER BY trans_date DESC, pct_equity DESC",
+                        conn,
+                        params=(isin_clean,),
+                    )
+                    if not df_p.empty:
+                        pledge_frames.append(df_p)
+    finally:
+        conn.close()
+
+    deals_df = pd.concat(deal_frames, ignore_index=True) if deal_frames else pd.DataFrame()
+    if not deals_df.empty:
+        deals_df["investor_group"] = deals_df["client_name"].map(classify_investor)
+    pledges_df = pd.concat(pledge_frames, ignore_index=True) if pledge_frames else pd.DataFrame()
+    return {"deals": deals_df, "pledges": pledges_df}

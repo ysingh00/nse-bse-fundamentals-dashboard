@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 import pandas as pd
 import streamlit as st
 
+import confluence
 import db
 
 PRESET_SCREENS = [
@@ -35,6 +37,212 @@ def cached_sync_stats() -> dict[str, Any]:
 def cached_company_history(company_key: str) -> pd.DataFrame:
     """Load historical annual/quarterly metrics for one company."""
     return db.load_company_history_df(company_key)
+
+
+@st.cache_data(ttl="30m", max_entries=100)
+def cached_5y_price_history(nse_symbol: str, bse_code: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Fetch and cache up to 5 years of daily OHLCV history and DMA indicators."""
+    return confluence.fetch_5y_price_history(nse_symbol=nse_symbol or None, bse_code=bse_code or None)
+
+
+@st.cache_data(ttl="5m", max_entries=100)
+def cached_stock_institutional_activity(
+    nse_symbol: str, bse_code: str, isin: str
+) -> dict[str, pd.DataFrame]:
+    """Fetch recent bulk/block deals and promoter pledges for a company from nse_dashboard.db."""
+    return confluence.load_stock_institutional_activity(
+        nse_symbol=nse_symbol or None,
+        bse_code=bse_code or None,
+        isin=isin or None,
+    )
+
+
+def get_app_origin() -> str:
+    """Return the running app's scheme + host[:port] origin when available."""
+    try:
+        current_url = getattr(st.context, "url", None)
+        if current_url:
+            parts = urlsplit(str(current_url))
+            if parts.scheme and parts.netloc:
+                return f"{parts.scheme}://{parts.netloc}"
+    except Exception:
+        pass
+    return ""
+
+
+def build_company_detail_url(company_key: str) -> str:
+    """Build a direct URL to open the company's full report & 5Y trend in a new tab/window."""
+    origin = get_app_origin()
+    encoded = quote(str(company_key or "").strip(), safe="")
+    return f"{origin}/company_detail?company={encoded}" if origin else f"/company_detail?company={encoded}"
+
+
+def _signed_pct_colored(val: float | None) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    num = float(val)
+    if num > 0:
+        return f":green[{num:+.1f}%]"
+    if num < 0:
+        return f":red[{num:+.1f}%]"
+    return "0.0%"
+
+
+def render_5y_price_trend_section(
+    row_dict: dict[str, Any],
+    *,
+    compact: bool = False,
+    key_prefix: str = "cd",
+) -> None:
+    """Render an interactive 5-year daily price trend chart with 50/200 DMA and returns."""
+    nse_sym = str(row_dict.get("nse_symbol") or "").strip()
+    bse_code = str(row_dict.get("bse_code") or "").strip()
+    name = str(row_dict.get("company_name") or nse_sym or bse_code or "Company")
+    ck = str(row_dict.get("company_key") or nse_sym or bse_code or "stock")
+
+    price_df, meta = cached_5y_price_history(nse_sym, bse_code)
+    if price_df.empty:
+        st.info(
+            f"5-year daily price chart unavailable for **{name}** ({meta.get('status')}). "
+            "Make sure the machine has internet access to Yahoo Finance.",
+            icon=":material/show_chart:",
+        )
+        return
+
+    hdr = card_header(
+        f"5-year price trend ({meta['ticker']})",
+        f"Daily adjusted close from {meta['start_date']} to {meta['end_date']} ({meta['years_covered']} yrs) · Blue = Price · Green = 50 DMA · Amber = 200 DMA",
+    )
+    horizon = hdr.segmented_control(
+        "Price horizon",
+        ["6M", "1Y", "3Y", "5Y"],
+        default="5Y",
+        required=True,
+        label_visibility="collapsed",
+        key=f"{key_prefix}_horizon_{ck}",
+    )
+
+    days_map = {"6M": 183, "1Y": 365, "3Y": 365 * 3, "5Y": 365 * 6}
+    max_dt = pd.to_datetime(price_df["date"].iloc[-1])
+    cutoff_str = (max_dt - pd.Timedelta(days=days_map[str(horizon)])).strftime("%Y-%m-%d")
+    view_df = price_df[price_df["date"] >= cutoff_str].copy()
+    if view_df.empty:
+        view_df = price_df.copy()
+
+    start_p = float(view_df["Close"].iloc[0])
+    end_p = float(view_df["Close"].iloc[-1])
+    horizon_ret = round((end_p - start_p) / start_p * 100.0, 1) if start_p > 0 else 0.0
+    view_high = float(view_df["Close"].max())
+    view_low = float(view_df["Close"].min())
+
+    trend_txt = str(meta["trend_label"])
+    if "Strong uptrend" in trend_txt or "Above 50 DMA" in trend_txt:
+        trend_badge = f":green-badge[:material/trending_up: {trend_txt}]"
+    elif "Downtrend" in trend_txt or "Below" in trend_txt:
+        trend_badge = f":red-badge[:material/trending_down: {trend_txt}]"
+    else:
+        trend_badge = f":orange-badge[:material/swap_horiz: {trend_txt}]"
+
+    st.markdown(trend_badge)
+
+    with st.grid(4, gap="small", row_height=96):
+        st.metric(
+            f"{horizon} price return",
+            _signed_pct_colored(horizon_ret),
+            f"₹{start_p:,.1f} → ₹{end_p:,.1f}",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+        st.metric(
+            "5Y CAGR (annualized)",
+            _signed_pct_colored(meta.get("cagr_pct")),
+            f"5Y total: {meta['return_total_pct']:+.1f}%",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+        st.metric(
+            "1Y / 3Y return",
+            _signed_pct_colored(meta.get("return_1y_pct")),
+            f"3Y: {fmt_num(meta.get('return_3y_pct'), suffix='%', decimals=1)}",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+        st.metric(
+            f"{horizon} high / low",
+            f"₹{view_high:,.1f}",
+            f"Low ₹{view_low:,.1f} ({meta['pct_from_high']:+.1f}% off 5Y Hi)",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+
+    chart_h = 240 if compact else 340
+    st.echarts_chart(
+        {
+            "legend": {"top": 0},
+            "tooltip": {"trigger": "axis", "valueFormatter": "₹%,.2f"},
+            "grid": {"left": 60, "right": 24, "top": 34, "bottom": 48},
+            "dataset": {"source": view_df[["date", "Close", "DMA 50", "DMA 200"]]},
+            "xAxis": {"type": "category"},
+            "yAxis": {"type": "value", "scale": True},
+            "dataZoom": [{"type": "inside"}, {"type": "slider", "height": 18, "bottom": 4}],
+            "series": [
+                {
+                    "type": "line",
+                    "name": "Close Price",
+                    "showSymbol": False,
+                    "itemStyle": {"color": "#2563EB"},
+                    "lineStyle": {"width": 2.2, "color": "#2563EB"},
+                    "areaStyle": {"opacity": 0.12, "color": "#2563EB"},
+                    "encode": {"x": "date", "y": "Close"},
+                },
+                {
+                    "type": "line",
+                    "name": "50 DMA",
+                    "showSymbol": False,
+                    "itemStyle": {"color": "#10B981"},
+                    "lineStyle": {"width": 1.5, "color": "#10B981"},
+                    "encode": {"x": "date", "y": "DMA 50"},
+                },
+                {
+                    "type": "line",
+                    "name": "200 DMA",
+                    "showSymbol": False,
+                    "itemStyle": {"color": "#F59E0B"},
+                    "lineStyle": {"width": 1.6, "type": "dashed", "color": "#F59E0B"},
+                    "encode": {"x": "date", "y": "DMA 200"},
+                },
+            ],
+        },
+        height=chart_h,
+        key=f"{key_prefix}_price_5y_{ck}_{horizon}",
+        alt=f"{horizon} daily price trend with 50-day and 200-day moving averages for {name}, returning {horizon_ret:+.1f}%",
+    )
+
+    if not compact:
+        st.echarts_chart(
+            {
+                "tooltip": {"trigger": "axis", "valueFormatter": "compact"},
+                "grid": {"left": 60, "right": 24, "top": 10, "bottom": 24},
+                "dataset": {"source": view_df[["date", "Volume"]]},
+                "xAxis": {"type": "category"},
+                "yAxis": {"type": "value"},
+                "series": [
+                    {
+                        "type": "bar",
+                        "name": "Daily Volume",
+                        "itemStyle": {"color": "#6366F1"},
+                        "encode": {"x": "date", "y": "Volume"},
+                    }
+                ],
+            },
+            height=120,
+            key=f"{key_prefix}_vol_5y_{ck}_{horizon}",
+            alt=f"{horizon} daily traded volume for {name}",
+        )
 
 
 def fmt_num(val: Any, suffix: str = "", prefix: str = "", decimals: int = 2) -> str:
@@ -171,12 +379,27 @@ def company_snapshot_drawer(row_dict: dict[str, Any]) -> None:
         st.metric("Sources", row_dict.get("data_sources") or "—", border=True, height="stretch")
 
     st.caption(f"Last synced: {row_dict.get('last_synced_at') or 'Not yet enriched'} ({sym})")
-    if st.button(
-        "Open full company deep dive",
-        icon=":material/arrow_forward:",
+    st.divider()
+    render_5y_price_trend_section(row_dict, compact=True, key_prefix="drawer")
+
+    btn_c1, btn_c2 = st.columns(2)
+    detail_url = build_company_detail_url(str(row_dict.get("company_key") or ""))
+    btn_c1.link_button(
+        "Open full report in new window",
+        url=detail_url,
+        icon=":material/open_in_new:",
         type="primary",
+        width="stretch",
+    )
+    if btn_c2.button(
+        "Open in this tab",
+        icon=":material/arrow_forward:",
+        type="secondary",
         width="stretch",
         key=f"drawer_open_{row_dict.get('company_key')}",
     ):
-        st.session_state["selected_company_key"] = row_dict.get("company_key")
+        ck = row_dict.get("company_key")
+        st.session_state["selected_company_key"] = ck
+        if ck:
+            st.session_state["company"] = ck
         st.switch_page("app_pages/company_detail.py")

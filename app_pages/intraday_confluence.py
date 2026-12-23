@@ -490,9 +490,11 @@ with st.container(border=True):
         display_df["grade_badge"] = display_df["setup_grade"].map(lambda v: [str(v)] if pd.notna(v) else [])
         display_df["direction_badge"] = display_df["direction"].map(lambda v: [str(v)] if pd.notna(v) else [])
         display_df["signal_badge"] = display_df["intraday_signal_raw"].map(lambda v: [str(v)] if pd.notna(v) else [])
-        display_df["chart_action"] = ":material/candlestick_chart: Inspect"
+        display_df["open_report"] = display_df["company_key"].map(ui_utils.build_company_detail_url)
+        display_df["chart_action"] = ":material/candlestick_chart: 5m"
 
         show_cols = [
+            "open_report",
             "symbol",
             "company_name",
             "grade_badge",
@@ -528,6 +530,13 @@ with st.container(border=True):
             hide_index=True,
             height=420,
             column_config={
+                "open_report": st.column_config.LinkColumn(
+                    "Full",
+                    display_text=":material/open_in_new:",
+                    help="Open complete company report & 5-year price trend in a new browser window",
+                    pinned=True,
+                    width="small",
+                ),
                 "symbol": st.column_config.TextColumn("Symbol", pinned=True, width="small"),
                 "company_name": st.column_config.TextColumn("Company", width="medium"),
                 "grade_badge": st.column_config.MultiselectColumn(
@@ -598,7 +607,7 @@ if not filtered.empty:
                 "Live 5-minute chart & indicator check",
                 "Blue = Price · Amber dashed = VWAP · Green = 9 EMA · Red = 20 EMA · Purple line = Inst. Deal VWAP",
             )
-            sel_c1, sel_c2 = st.columns([3, 1.2], vertical_alignment="bottom")
+            sel_c1, sel_c2, sel_c3 = st.columns([2.6, 1.1, 1.1], vertical_alignment="bottom")
             chosen_sym = sel_c1.selectbox(
                 "Select watchlist stock to inspect",
                 options=symbols_list,
@@ -614,6 +623,14 @@ if not filtered.empty:
                 type="primary",
                 width="stretch",
                 key="ic_load_single_5m",
+            )
+            sel_c3.link_button(
+                "Full & 5Y",
+                url=ui_utils.build_company_detail_url(str(selected_meta["company_key"])),
+                icon=":material/open_in_new:",
+                type="secondary",
+                width="stretch",
+                help="Open complete company profile & 5-year price trend in a new browser window",
             )
 
             ticker_str = str(selected_meta["yf_ticker"])

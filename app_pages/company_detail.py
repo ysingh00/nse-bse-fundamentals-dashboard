@@ -32,18 +32,17 @@ df_labels["display_label"] = df_labels.apply(
 keys = df_labels["company_key"].tolist()
 labels_map = dict(zip(keys, df_labels["display_label"]))
 
-default_idx = 0
 preselected = st.session_state.get("selected_company_key")
-if preselected in keys:
-    default_idx = keys.index(preselected)
+if "company" not in st.session_state and preselected in keys:
+    st.session_state["company"] = preselected
 
 ctrl_c1, ctrl_c2 = st.columns([4, 1], vertical_alignment="bottom")
 selected_key = ctrl_c1.selectbox(
     "Select NSE or BSE listed company",
     options=keys,
-    index=default_idx,
     format_func=lambda k: labels_map.get(k, k),
-    key="deep_dive_company_select",
+    key="company",
+    bind="query-params",
 )
 st.session_state["selected_company_key"] = selected_key
 
@@ -90,6 +89,10 @@ if row.get("sync_status") != "synced":
         "This company's deep fundamentals have not been synced yet. Click 'Refresh live' above to pull NSE, BSE, and Screener.in metrics immediately.",
         icon=":material/pending:",
     )
+
+# 5-Year Daily Price Trend & Moving Averages
+with st.container(border=True):
+    ui_utils.render_5y_price_trend_section(row, compact=False, key_prefix="cd")
 
 # 12+ Metrics Grid
 with st.grid(4, gap="medium", row_height=115):
@@ -278,3 +281,66 @@ if not hist.empty:
                 )
             else:
                 st.caption("No quarterly shareholding trend available.")
+
+# Recent Institutional Bulk/Block Deals & Promoter Pledges (from companion nse_dashboard.db when connected)
+inst_activity = ui_utils.cached_stock_institutional_activity(
+    str(row.get("nse_symbol") or ""),
+    str(row.get("bse_code") or ""),
+    str(row.get("isin") or ""),
+)
+deals_df = inst_activity["deals"]
+pledges_df = inst_activity["pledges"]
+
+if not deals_df.empty or not pledges_df.empty:
+    ia_c1, ia_c2 = st.columns(2)
+    with ia_c1:
+        with st.container(border=True):
+            ui_utils.card_header(
+                f"Recent bulk & block deals ({len(deals_df)})",
+                "Large institutional & prop transactions recorded in nse_dashboard.db",
+            )
+            if deals_df.empty:
+                st.caption("No recent NSE or BSE bulk/block deals recorded for this stock.")
+            else:
+                st.dataframe(
+                    deals_df,
+                    hide_index=True,
+                    height=240,
+                    column_config={
+                        "exchange": st.column_config.TextColumn("Exch", width="small"),
+                        "trade_date": st.column_config.TextColumn("Date"),
+                        "deal_type": st.column_config.TextColumn("Type", width="small"),
+                        "client_name": st.column_config.TextColumn("Client"),
+                        "investor_group": st.column_config.TextColumn("Group"),
+                        "buy_sell": st.column_config.TextColumn("Side", width="small"),
+                        "quantity": st.column_config.NumberColumn("Qty", format="%,d"),
+                        "price": st.column_config.NumberColumn("Price", format="₹%,.2f"),
+                        "value_cr": st.column_config.NumberColumn("Value", format="₹%,.2f Cr"),
+                    },
+                    alt=f"Recent bulk and block deals for {row.get('company_name')}",
+                )
+    with ia_c2:
+        with st.container(border=True):
+            ui_utils.card_header(
+                f"Recent promoter pledge disclosures ({len(pledges_df)})",
+                "Latest pledge, unpledge, and invocation filings",
+            )
+            if pledges_df.empty:
+                st.caption("No recent promoter pledge or unpledge filings recorded for this stock.")
+            else:
+                st.dataframe(
+                    pledges_df,
+                    hide_index=True,
+                    height=240,
+                    column_config={
+                        "exchange": st.column_config.TextColumn("Exch", width="small"),
+                        "trans_date": st.column_config.TextColumn("Date"),
+                        "promoter_name": st.column_config.TextColumn("Promoter"),
+                        "action_type": st.column_config.TextColumn("Action", width="small"),
+                        "quantity": st.column_config.NumberColumn("Shares", format="%,d"),
+                        "pct_equity": st.column_config.NumberColumn("Equity %", format="%.2f%%"),
+                        "post_pledge_pct": st.column_config.NumberColumn("Post Pledge %", format="%.2f%%"),
+                        "lender": st.column_config.TextColumn("Lender"),
+                    },
+                    alt=f"Recent promoter pledge disclosures for {row.get('company_name')}",
+                )

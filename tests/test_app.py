@@ -226,6 +226,27 @@ class DashboardTests(unittest.TestCase):
             self.assertGreaterEqual(tcs_row["confluence_score"], 80)
             self.assertEqual(jsw_row["setup_grade"], "Avoid / Trap")
 
+    def test_5y_price_metrics(self) -> None:
+        idx = pd.date_range("2021-12-20", periods=1250, freq="B")
+        closes = [100.0 * (1.0008 ** i) for i in range(len(idx))]
+        hist = pd.DataFrame(
+            {
+                "Open": closes,
+                "High": [c * 1.01 for c in closes],
+                "Low": [c * 0.99 for c in closes],
+                "Close": closes,
+                "Volume": [500000] * len(idx),
+            },
+            index=idx,
+        )
+        out_df, meta = confluence.compute_5y_price_metrics(hist, ticker_used="TCS.NS")
+        self.assertEqual(meta["status"], "OK")
+        self.assertEqual(meta["ticker"], "TCS.NS")
+        self.assertGreater(meta["return_total_pct"], 100.0)
+        self.assertIsNotNone(meta["cagr_pct"])
+        self.assertIn("Strong uptrend", meta["trend_label"])
+        self.assertEqual(len(out_df), len(idx))
+
 
 if __name__ == "__main__":
     unittest.main()
